@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
-"""Paired degradation metrics; primary and secondary outputs remain separate."""
+"""Paired degradation metrics; primary and secondary outputs remain separate.
+
+Output handling: the paired-gap table and its ensemble-spread companion are
+never replaced unless --overwrite is passed, in which case each previous file
+is copied to <name>.bak first. --dry-run reports the planned writes and exits.
+"""
 import argparse
 from pathlib import Path
+
 import numpy as np
 import pandas as pd
+
+from io_utils import OutputExistsError, OutputPolicy, add_output_args
 
 KEY = ["country", "method", "origin", "seed"]
 
@@ -60,11 +68,19 @@ def compute_ensemble_spread(df):
     out["iqr"] = out.q75-out.q25
     return out
 
-def write_metrics(df, path):
-    path.parent.mkdir(parents=True, exist_ok=True)
+def write_metrics(df, path, policy: OutputPolicy, dry_run_label="metrics"):
+    """Write the paired-gap table and its spread companion under one policy.
+
+    Both files are checked before either is written, so a refused overwrite
+    cannot leave a new gap table beside a stale spread table.
+    """
+    path = Path(path)
+    spread_path = path.with_name(path.stem + "_spread.csv")
+    policy.preflight([path, spread_path], dry_run_label)
+
     gap = compute_mase_gap(df)
-    gap.to_csv(path, index=False)
-    compute_ensemble_spread(df).to_csv(path.with_name(path.stem+"_spread.csv"), index=False)
+    policy.write_csv(gap, path, index=False)
+    policy.write_csv(compute_ensemble_spread(df), spread_path, index=False)
     return gap
 
 def main():
@@ -73,15 +89,39 @@ def main():
     ap.add_argument("--italy-grid",required=True,type=Path)
     ap.add_argument("--out",required=True,type=Path)
     ap.add_argument("--include-secondary",action="store_true")
+    add_output_args(ap)
     a=ap.parse_args()
+    policy=OutputPolicy.from_args(a)
+
     gh=load_grid(a.grid,"ghana"); it=load_grid(a.italy_grid)
     primary=it[it.country=="italy_primary"]
     if primary.empty: raise ValueError("No Italy primary fits supplied")
-    write_metrics(pd.concat([gh,primary],ignore_index=True),a.out)
+
+    # Check every requested output before computing or writing anything.
+    requested=[a.out]
+    if a.include_secondary:
+        requested.append(a.out.with_name(a.out.stem+"_secondary_robustness.csv"))
+    policy.preflight(
+        [p for out in requested for p in (out, out.with_name(out.stem+"_spread.csv"))],
+        "equity metrics output",
+    )
+
+    write_metrics(pd.concat([gh,primary],ignore_index=True),a.out,policy,"primary metrics")
+
     sec=it[it.country=="italy_secondary"]
     if a.include_secondary:
         if sec.empty: raise ValueError("--include-secondary requested but no secondary fits supplied")
-        write_metrics(sec,a.out.with_name(a.out.stem+"_secondary_robustness.csv"))
+        secondary_out=a.out.with_name(a.out.stem+"_secondary_robustness.csv")
+        write_metrics(sec,secondary_out,policy,"secondary metrics")
     elif not sec.empty: print("Secondary rows excluded from primary comparison")
 
-if __name__=="__main__": main()
+    if policy.dry_run:
+        print("\ndry-run: nothing written.")
+
+if __name__=="__main__":
+    try:
+        main()
+    except OutputExistsError as exc:
+        # An existing output without --overwrite is an expected refusal, not a
+        # crash: report it plainly and exit non-zero for the runner.
+        raise SystemExit(f"error: {exc}")

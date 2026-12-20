@@ -3,30 +3,27 @@
 Restricted correction truncates at the configured validity cutoff. Dates/
 cutoff are inherited experiment choices, not newly validated epidemiological
 claims. No illustrative time-varying ratios allowed.
+
+Output handling: existing arm outputs are never replaced unless --overwrite is
+passed, in which case each previous file is copied to <name>.bak first (the
+help text previously promised a backup that the code did not make). --dry-run
+reports the planned writes and exits.
 """
 from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import numpy as np
 import pandas as pd
+
+from io_utils import OutputPolicy, add_output_args
 
 PRIMARY_START = "2020-02-20"
 PRIMARY_END = "2020-05-20"
 R6_VALID_END = "2020-08-31"
 PRIMARY_D = 5
 
-
-def atomic_csv(df, path, **kwargs):
-    """Write a CSV through a temporary file so interrupted writes do not leave partial output."""
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    try:
-        df.to_csv(tmp, **kwargs)
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists(): tmp.unlink()
 
 def load_raw(path):
     """Load the required source fields and reject data needing manual resolution."""
@@ -146,21 +143,25 @@ def main():
     ap.add_argument("--ascertainment", choices=["fixed", "restrict", "none", "timevarying"])
     ap.add_argument("--valid-until", default=R6_VALID_END)
     ap.add_argument("--missing-days", choices=["error", "zero"], default="error")
-    ap.add_argument("--overwrite", action="store_true", help="Explicitly replace existing arm outputs; back them up first")
+    add_output_args(ap)
     a = ap.parse_args()
-    try:
-        master, weekly, audit = process(load_raw(a.input), a.arm, a.start, a.end,
-            a.ascertainment, a.missing_days, a.valid_until)
-    except (ValueError, OSError) as exc: ap.error(str(exc))
+    policy = OutputPolicy.from_args(a)
     prefix = f"italy_{a.arm}"
 
-    # Refuse accidental replacement of a partial or complete output set unless
-    # overwrite was explicitly requested.
-    names = [f"{prefix}_national_master.csv", f"{prefix}_weekly.csv", f"{prefix}_millevoi_format.csv", f"{prefix}_audit_summary.json"]
+    names = [f"{prefix}_national_master.csv", f"{prefix}_weekly.csv",
+             f"{prefix}_millevoi_format.csv", f"{prefix}_audit_summary.json"]
     paths = [a.outdir / name for name in names]
-    if not a.overwrite and any(p.exists() for p in paths):
-        ap.error("Output already exists. Use a new outdir or back up then pass --overwrite")
-    a.outdir.mkdir(parents=True, exist_ok=True)
+
+    # Refuse accidental replacement before doing any work: an explicit
+    # --overwrite is required, and the previous files are backed up on write.
+    try:
+        policy.preflight(paths, f"Italy-{a.arm} output")
+        master, weekly, audit = process(load_raw(a.input), a.arm, a.start, a.end,
+            a.ascertainment, a.missing_days, a.valid_until)
+    except (ValueError, OSError) as exc:
+        ap.error(str(exc))
+
+    policy.ensure_dir(a.outdir)
 
     # Export the legacy runner's expected I/H columns while retaining the richer
     # master and weekly products for reproducibility and later review.
@@ -169,12 +170,15 @@ def main():
 
     # Write the three CSV products atomically and publish the audit after adding
     # the source-file hash, so outputs can be traced to their exact input.
-    atomic_csv(master, paths[0])
-    atomic_csv(weekly, paths[1])
-    atomic_csv(export, paths[2], index=False)
-    tmp = paths[3].with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(audit, indent=2, allow_nan=False), encoding="utf-8")
-    os.replace(tmp, paths[3])
+    policy.write_csv(master, paths[0])
+    policy.write_csv(weekly, paths[1])
+    policy.write_csv(export, paths[2], index=False)
+    policy.write_json(audit, paths[3], allow_nan=False)
+
+    if policy.dry_run:
+        print("\ndry-run: nothing written.")
+        return
+
     print(json.dumps(audit, indent=2, allow_nan=False))
     if not audit["training_ready"]:
         print("WARNING: Output is NOT training-ready. Undefined target values were preserved, not zero-filled.")

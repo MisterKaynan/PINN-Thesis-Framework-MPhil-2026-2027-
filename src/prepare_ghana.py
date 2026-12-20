@@ -32,20 +32,36 @@ DESIGN DECISIONS (each is defensible in the report; none is silent)
 6. `Non spécifié` is a real reporting category (first appears 2020-10-08).
    Included in the primary national series; an excluding variant is exported.
 
-Usage:  python3 prepare_ghana.py --input <csv> --outdir <dir>
+Usage:  python3 prepare_ghana.py --input <csv> --outdir <dir> [--overwrite]
+
+Output handling: existing outputs in --outdir are never replaced unless
+--overwrite is passed, in which case each previous file is copied to
+<name>.bak first. --dry-run reports the planned writes and exits.
 """
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+from io_utils import OutputExistsError, OutputPolicy, add_output_args
+
 RAW_COLS = ["CONTAMINES", "DECES", "GUERIS"]
 PROXY_WINDOWS = [5, 7, 10, 14]
 PRIMARY_D = 5          # matches Millevoi et al. (2024), infectious period D = 5 d
 QUIET_THRESHOLD = 10   # cases in +/- 3 day window below which a zero is plausible
+
+OUTPUT_NAMES = [
+    "ghana_national_master.csv",
+    "ghana_national_excl_unspecified.csv",
+    "ghana_weekly.csv",
+    "revision_log.csv",
+    "ghana_millevoi_format.csv",
+    "audit_summary.json",
+]
 
 
 def load_raw(path: Path) -> pd.DataFrame:
@@ -157,12 +173,15 @@ def millevoi_export(master: pd.DataFrame, masks: pd.DataFrame) -> pd.DataFrame:
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--input", required=True, type=Path)
     ap.add_argument("--outdir", required=True, type=Path)
+    add_output_args(ap)
     args = ap.parse_args()
-    args.outdir.mkdir(parents=True, exist_ok=True)
+    policy = OutputPolicy.from_args(args)
 
+    # Build every product in memory first, so a validation failure leaves
+    # nothing on disk and a refused overwrite costs no writing at all.
     raw = load_raw(args.input)
     revisions = log_revisions(raw)
 
@@ -172,14 +191,6 @@ def main():
     master = add_proxies(nat)
     master = master.join(masks)
     weekly = weekly_aggregate(nat)
-
-    master.to_csv(args.outdir / "ghana_national_master.csv")
-    nat_excl.to_csv(args.outdir / "ghana_national_excl_unspecified.csv")
-    weekly.to_csv(args.outdir / "ghana_weekly.csv")
-    revisions.to_csv(args.outdir / "revision_log.csv", index=False)
-    millevoi_export(master, masks).to_csv(
-        args.outdir / "ghana_millevoi_format.csv", index=False
-    )
 
     n = len(master)
     obs = int(masks["observed_simple"].sum())
@@ -202,12 +213,35 @@ def main():
         "cases_excl_unspecified": int(nat_excl["daily_incidence"].sum()),
         "primary_infectious_period_D": PRIMARY_D,
         "n_weeks": int(len(weekly)),
+        # Bind these outputs to the exact source file used to build them.
+        "input_path": str(args.input.resolve()),
+        "input_sha256": hashlib.sha256(args.input.read_bytes()).hexdigest(),
     }
-    (args.outdir / "audit_summary.json").write_text(json.dumps(summary, indent=2))
+
+    out = args.outdir
+    policy.ensure_dir(out)
+
+    policy.write_csv(master, out / OUTPUT_NAMES[0])                 # keep date index
+    policy.write_csv(nat_excl, out / OUTPUT_NAMES[1])               # keep date index
+    policy.write_csv(weekly, out / OUTPUT_NAMES[2])                 # keep week index
+    policy.write_csv(revisions, out / OUTPUT_NAMES[3], index=False)
+    policy.write_csv(
+        millevoi_export(master, masks), out / OUTPUT_NAMES[4], index=False
+    )
+    policy.write_json(summary, out / OUTPUT_NAMES[5], allow_nan=False)
+
+    if policy.dry_run:
+        print("\ndry-run: nothing written.")
+        return
 
     print(json.dumps(summary, indent=2))
-    print("\nWrote:", *[p.name for p in sorted(args.outdir.glob('*'))], sep="\n  ")
+    print("\nWrote:", *[p.name for p in sorted(out.glob('*'))], sep="\n  ")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except OutputExistsError as exc:
+        # An existing output without --overwrite is an expected refusal, not a
+        # crash: report it plainly and exit non-zero for the runner.
+        raise SystemExit(f"error: {exc}")

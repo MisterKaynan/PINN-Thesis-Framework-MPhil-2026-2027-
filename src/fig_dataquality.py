@@ -5,7 +5,13 @@ The Italy-secondary panel is only produced from a master regenerated with
 ``--ascertainment none``. Its audit metadata and post-cutoff proxy coverage are
 validated before plotting, preventing stale or zero-corrupted outputs from
 being presented as a multi-wave robustness series.
+
+Output handling: the PNG is never replaced unless --overwrite is passed, in
+which case the previous figure is copied to fig_data_quality.png.bak first.
+--dry-run validates the inputs, reports the planned write, and exits. The
+input masters are only read, never modified.
 """
+import argparse
 import json
 from pathlib import Path
 
@@ -16,14 +22,13 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from io_utils import OutputExistsError, OutputPolicy, add_output_args
 
-# Keep input and output locations centralized so the checks and plotted series
-# always refer to the same processed products.
-OUT = Path("results/figures/fig_data_quality.png")
-GHANA_PATH = Path("data/processed/ghana_national_master.csv")
-ITALY_PRIMARY_PATH = Path("data/processed/italy_primary_national_master.csv")
-ITALY_SECONDARY_PATH = Path("data/processed/italy_secondary_national_master.csv")
-ITALY_SECONDARY_AUDIT_PATH = Path("data/processed/italy_secondary_audit_summary.json")
+
+# Default locations, overridable from the command line. Keeping them centralized
+# ensures the checks and the plotted series always refer to the same products.
+DEFAULT_OUT = Path("results/figures/fig_data_quality.png")
+DEFAULT_DATA_DIR = Path("data/processed")
 R6_VALID_END = pd.Timestamp("2020-08-31")
 
 
@@ -209,22 +214,36 @@ def panel_italy(
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
+    add_output_args(parser)
+    args = parser.parse_args()
+    policy = OutputPolicy.from_args(args)
+
+    # Resolve every input against one directory, so the plotted series and the
+    # audit checks cannot silently come from different preprocessing runs.
+    ghana_path = args.data_dir / "ghana_national_master.csv"
+    italy_primary_path = args.data_dir / "italy_primary_national_master.csv"
+    italy_secondary_path = args.data_dir / "italy_secondary_national_master.csv"
+    italy_secondary_audit_path = args.data_dir / "italy_secondary_audit_summary.json"
+
     # Load and validate every available Italy input before creating a figure.
     # A stale secondary product therefore fails closed without writing an
     # incomplete or misleading PNG.
-    ghana = load_daily_master(GHANA_PATH, "Ghana")
+    ghana = load_daily_master(ghana_path, "Ghana")
     italy_primary = None
-    if ITALY_PRIMARY_PATH.exists():
-        italy_primary = load_daily_master(ITALY_PRIMARY_PATH, "Italy-primary")
+    if italy_primary_path.exists():
+        italy_primary = load_daily_master(italy_primary_path, "Italy-primary")
         validate_italy_master(italy_primary, "Italy-primary")
 
     italy_secondary = None
     secondary_coverage = None
-    if ITALY_SECONDARY_PATH.exists():
-        italy_secondary = load_daily_master(ITALY_SECONDARY_PATH, "Italy-secondary")
+    if italy_secondary_path.exists():
+        italy_secondary = load_daily_master(italy_secondary_path, "Italy-secondary")
         validate_italy_master(italy_secondary, "Italy-secondary")
         secondary_coverage = validate_secondary_master(
-            italy_secondary, ITALY_SECONDARY_AUDIT_PATH
+            italy_secondary, italy_secondary_audit_path
         )
 
     # The Ghana panel is always present; Italy panels are added only when their
@@ -274,13 +293,20 @@ def main() -> None:
 
     # Save only after successful validation and plot construction, then report
     # the secondary coverage evidence alongside the generated figure path.
-    OUT.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(OUT, dpi=170, bbox_inches="tight")
+    policy.save_figure(fig, args.out, dpi=170, bbox_inches="tight")
     plt.close(fig)
-    print(f"ok: wrote {OUT}")
+    if policy.dry_run:
+        print("\ndry-run: nothing written.")
+        return
+    print(f"ok: wrote {args.out}")
     if secondary_coverage is not None:
         print(f"Italy-secondary coverage audit: {secondary_coverage}")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except OutputExistsError as exc:
+        # An existing output without --overwrite is an expected refusal, not a
+        # crash: report it plainly and exit non-zero for the runner.
+        raise SystemExit(f"error: {exc}")

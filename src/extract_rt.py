@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Fit the reduced-SIR PINN and export its learned effective R_t trajectory."""
+"""Fit the reduced-SIR PINN and export its learned effective R_t trajectory.
+
+Output handling: the four targets (trajectories, daily median, fit summary,
+figure) are checked BEFORE training starts, so a refused overwrite fails in
+seconds rather than after a full refit. Existing files are replaced only with
+--overwrite, and each previous file is copied to <name>.bak first.
+"""
 from __future__ import annotations
 
 import argparse
@@ -9,6 +15,8 @@ import sys
 
 import numpy as np
 import pandas as pd
+
+from io_utils import OutputPolicy, add_output_args
 
 
 # External reference overlays stay opt-in and empty until values have been
@@ -189,6 +197,7 @@ def plot_rt(
     daily_summary: pd.DataFrame,
     country: str,
     out_png: Path,
+    policy: OutputPolicy,
 ) -> None:
     """Plot median learned R_net by mode with across-seed 10-90% bands."""
     import matplotlib
@@ -252,8 +261,7 @@ def plot_rt(
     axis.spines["right"].set_visible(False)
 
     fig.tight_layout()
-    out_png.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_png, dpi=160)
+    policy.save_figure(fig, out_png, dpi=160)
     plt.close(fig)
 
 
@@ -282,14 +290,21 @@ def main() -> None:
     parser.add_argument("--summary-csv", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--plot-country", help=argparse.SUPPRESS)
     parser.add_argument("--plot-output", type=Path, help=argparse.SUPPRESS)
+    add_output_args(parser)
     args = parser.parse_args()
+    policy = OutputPolicy.from_args(args)
 
     # The plotting subprocess reads the already-validated median table and
     # exits without importing or initializing PyTorch.
     if args.plot_only:
         if not args.summary_csv or not args.plot_country or not args.plot_output:
             parser.error("--plot-only requires --summary-csv, --plot-country, and --plot-output")
-        plot_rt(pd.read_csv(args.summary_csv), args.plot_country, args.plot_output)
+        plot_rt(
+            pd.read_csv(args.summary_csv),
+            args.plot_country,
+            args.plot_output,
+            policy,
+        )
         return
 
     # The public extraction workflow requires a source master, arm identity,
@@ -297,8 +312,7 @@ def main() -> None:
     if not args.master or not args.country or not args.outdir:
         parser.error("--master, --country, and --outdir are required")
 
-    # Validate all requested settings and input data before doing any expensive
-    # training or writing output files.
+    # Validate all requested settings before doing any expensive training.
     for name in ("epochs_joint", "epochs_split_data", "epochs_split_ode", "collocation"):
         if getattr(args, name) < 1:
             parser.error(f"--{name.replace('_', '-')} must be positive")
@@ -308,6 +322,25 @@ def main() -> None:
         parser.error("--modes must contain unique modes")
     if not np.isfinite(args.delta) or args.delta <= 0:
         parser.error("--delta must be finite and positive")
+
+    # Resolve the four output paths and check them BEFORE the first epoch. A
+    # refused overwrite must not cost a full refit, and a dry run must not
+    # start training at all.
+    tag = args.country
+    traj_out = args.outdir / f"rt_trajectories_{tag}.csv"
+    med_out = args.outdir / f"rt_median_{tag}.csv"
+    summary_out = args.outdir / f"rt_summary_{tag}.csv"
+    fig_out = args.outdir / f"fig_rt_{tag}.png"
+    try:
+        policy.preflight([traj_out, med_out, summary_out, fig_out], "R_t output")
+    except OSError as exc:
+        parser.error(str(exc))
+
+    if policy.dry_run:
+        policy.ensure_dir(args.outdir)
+        print("\ndry-run: no training and no outputs written.")
+        return
+
     if args.device == "cuda" and not __import__("torch").cuda.is_available():
         parser.error("--device cuda requested but CUDA is not available")
     master, incidence = load_master(args.master, args.country)
@@ -351,29 +384,27 @@ def main() -> None:
     if daily_summary.empty or fit_summary.empty:
         raise ValueError("No fitted PINN trajectories were produced")
 
-    args.outdir.mkdir(parents=True, exist_ok=True)
-    tag = args.country
-    traj_out = args.outdir / f"rt_trajectories_{tag}.csv"
-    med_out = args.outdir / f"rt_median_{tag}.csv"
-    summary_out = args.outdir / f"rt_summary_{tag}.csv"
-    fig_out = args.outdir / f"fig_rt_{tag}.png"
-    trajectories.to_csv(traj_out, index=False)
-    daily_summary.to_csv(med_out, index=False)
-    fit_summary.to_csv(summary_out, index=False)
-    subprocess.run(
-        [
-            sys.executable,
-            str(Path(__file__).resolve()),
-            "--plot-only",
-            "--summary-csv",
-            str(med_out),
-            "--plot-country",
-            tag,
-            "--plot-output",
-            str(fig_out),
-        ],
-        check=True,
-    )
+    policy.ensure_dir(args.outdir)
+    policy.write_csv(trajectories, traj_out, index=False)
+    policy.write_csv(daily_summary, med_out, index=False)
+    policy.write_csv(fit_summary, summary_out, index=False)
+
+    # The figure is drawn in a child process so Matplotlib is never imported
+    # into the process that initialized the model's OpenMP runtime. The output
+    # policy is forwarded, so the child applies the same overwrite rule.
+    plot_args = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--plot-only",
+        "--summary-csv", str(med_out),
+        "--plot-country", tag,
+        "--plot-output", str(fig_out),
+    ]
+    if policy.overwrite:
+        plot_args.append("--overwrite")
+    if not policy.backup:
+        plot_args.append("--no-backup")
+    subprocess.run(plot_args, check=True)
     print(f"ok: wrote {traj_out}, {med_out}, {summary_out}, {fig_out}")
 
 
