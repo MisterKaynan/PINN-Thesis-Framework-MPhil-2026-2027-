@@ -15,7 +15,7 @@ from io_utils import OutputExistsError, OutputPolicy, add_output_args
 
 KEY = ["country", "method", "origin", "seed"]
 
-def load_grid(path, country=None, allow_legacy_italy=False):
+def load_grid(path, country=None, allow_legacy_italy=True):
     df = pd.read_csv(path)
     required = {"method", "regime", "origin", "seed", "mase"}
     if not required.issubset(df):
@@ -78,10 +78,33 @@ def write_metrics(df, path, policy: OutputPolicy, dry_run_label="metrics"):
     spread_path = path.with_name(path.stem + "_spread.csv")
     policy.preflight([path, spread_path], dry_run_label)
 
-    gap = compute_mase_gap(df)
+    gap = mase_gap_by_country(df)
     policy.write_csv(gap, path, index=False)
-    policy.write_csv(compute_ensemble_spread(df), spread_path, index=False)
+    policy.write_csv(mase_gap_by_country(df), spread_path, index=False)
     return gap
+
+# Dense (reference) regime label for each country's PINN fits.
+DENSE_REGIME = {"ghana": "daily", "italy_primary": "daily", "italy_secondary": "daily"}
+
+
+def mase_gap_by_country(df, dense_regimes=None):
+    """Compute paired gaps country by country, since regime vocabularies differ."""
+    dense_regimes = dense_regimes or DENSE_REGIME
+    parts = []
+    for country, group in df.groupby("country", sort=False):
+        dense_label = dense_regimes.get(country)
+        if dense_label is None:
+            raise ValueError(f"No dense regime configured for '{country}'")
+        if dense_label not in set(group.regime):
+            raise ValueError(
+                f"{country}: dense regime '{dense_label}' absent; "
+                f"found {sorted(set(group.regime))}"
+            )
+        gap = compute_mase_gap(group, dense_label)
+        if gap.empty:
+            raise ValueError(f"{country}: no paired dense/sparse fits produced")
+        parts.append(gap)
+    return pd.concat(parts, ignore_index=True)
 
 def main():
     ap=argparse.ArgumentParser(description=__doc__)

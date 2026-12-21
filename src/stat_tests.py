@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from scipy import stats
+from grid_io import load_grid
 
 
 # Seeds are repeated fits nested within the same forecast origin, not
@@ -18,33 +19,44 @@ from scipy import stats
 MIN_INDEPENDENT_ORIGINS = 10
 REQUIRED_COLUMNS = {"country", "method", "regime", "origin", "seed", "mase"}
 PAIR_COLUMNS = ["country", "method", "regime", "origin", "seed"]
+# Columns that must be text, and columns that must parse as numbers.
+TEXT_COLUMNS = ["country", "method", "regime"]
+NUMERIC_COLUMNS = ["origin", "seed"]
 PINN_METHODS = {"pinn_split", "pinn_joint"}
 
 
 def validate_results(df: pd.DataFrame, label: str) -> pd.DataFrame:
-    """Reject malformed or duplicate fit records before computing summaries."""
+    """Reject malformed fit records before computing summaries."""
     missing = REQUIRED_COLUMNS - set(df.columns)
     if missing:
         raise ValueError(f"{label} is missing required columns: {sorted(missing)}")
 
     clean = df.copy()
-    for column in ("country", "method", "regime", "origin", "seed"):
+
+    # Text identity columns: no blanks, no numbers stored as text-free values.
+    for column in TEXT_COLUMNS:
         if clean[column].isna().any():
             raise ValueError(f"{label} contains missing values in '{column}'")
-    for column in ("country", "method", "regime"):
         if not clean[column].map(lambda value: isinstance(value, str)).all():
             raise ValueError(f"{label} contains non-text values in '{column}'")
+
+    # Numeric identity columns: coerce, then insist nothing was lost.
+    for column in NUMERIC_COLUMNS:
+        clean[column] = pd.to_numeric(clean[column], errors="raise")
+        if clean[column].isna().any():
+            raise ValueError(f"{label} contains missing values in '{column}'")
 
     clean["mase"] = pd.to_numeric(clean["mase"], errors="raise")
     if not np.isfinite(clean["mase"].to_numpy(dtype=float)).all():
         raise ValueError(f"{label} contains non-finite MASE values")
 
+    # load_grid already rejects duplicates; kept as defence in depth in case
+    # validate_results is ever called on a frame that did not pass through it.
     duplicates = clean.duplicated(PAIR_COLUMNS, keep=False)
     if duplicates.any():
         examples = clean.loc[duplicates, PAIR_COLUMNS].head(5).to_dict("records")
         raise ValueError(f"{label} contains duplicate fit keys: {examples}")
     return clean
-
 
 def inference_label(*origin_counts: int) -> str:
     """Describe whether origin counts meet this script's reporting threshold."""
@@ -228,14 +240,14 @@ def main() -> None:
 
     # Validate identity and fit keys before testing. A missing Ghana country
     # label is unambiguous for this input; Italy arm labels are never guessed.
-    ghana = pd.read_csv(args.grid)
+    ghana = load_grid(args.grid)
     if "country" not in ghana.columns:
         ghana["country"] = "ghana"
     ghana = validate_results(ghana, "--grid")
     if set(ghana["country"].astype(str)) != {"ghana"}:
         raise ValueError("--grid must contain Ghana rows only; cross-country pooling is refused")
 
-    italy = validate_results(pd.read_csv(args.italy_grid), "--italy-grid")
+    italy = validate_results(load_grid(args.italy_grid), "--italy-grid")
     italy_countries = set(italy["country"].astype(str))
     allowed_italy = {"italy_primary", "italy_secondary"}
     if not italy_countries or not italy_countries.issubset(allowed_italy):

@@ -1,0 +1,30 @@
+{
+  "version": 3,
+  "arm": "secondary",
+  "country": "italy_secondary",
+  "date_start": "2020-01-29",
+  "date_end": "2022-10-23",
+  "n_days": 999,
+  "n_weeks": 143,
+  "ascertainment_mode": "none",
+  "ratio": 1.0,
+  "valid_until": null,
+  "total_cases_raw": 23300510.0,
+  "total_cases_corrected": 23300510.0,
+  "total_cases_corrected_defined_only": 23300510.0,
+  "corrected_undefined_days": 0,
+  "proxy_undefined_days": 0,
+  "total_hospitalisations": 684497.0,
+  "primary_infectious_period_D": 5,
+  "missing_days_policy": "error",
+  "imputed_zero_days": 0,
+  "training_ready": true,
+  "target_basis": "reported incidence",
+  "notes": [
+    "Restricted mode truncates at valid_until; unknown correction is never represented as zero.",
+    "Rolling proxies are not summed as case totals.",
+    "Configured dates and correction assumptions require study-specific justification.",
+    "Zero imputation applies only to dates missing from the source and only when --missing-days zero is explicitly selected."
+  ],
+  "input_sha256": "ace7f548eb27e4770d767ba57ba007956243c45aa260b8f939005bfcb7335e73"
+}
